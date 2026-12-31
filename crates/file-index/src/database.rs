@@ -75,6 +75,7 @@ impl Index {
         }
         let connection = Connection::open(path)?;
         connection.busy_timeout(BUSY_WAIT)?;
+        crate::query::register_name_prefix(&connection)?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != SCHEMA_VERSION {
             connection.execute_batch("DROP TABLE IF EXISTS search;
@@ -96,6 +97,7 @@ impl Index {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         connection.busy_timeout(BUSY_WAIT)?;
+        crate::query::register_name_prefix(&connection)?;
         Ok(Self { connection })
     }
 
@@ -264,5 +266,32 @@ impl Index {
     /// The entries that best match `query`, a matching name ranked above matching contents.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<FileHit>, IndexError> {
         crate::query::search(&self.connection, query, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_prefixes_rank_before_the_candidate_limit() -> Result<(), IndexError> {
+        let index = Index::open(Path::new(":memory:"))?;
+        let add = |name: &str, modified| {
+            let stamp = Stamp {
+                modified,
+                size: 1,
+                is_dir: false,
+            };
+            index.put(&format!("/dummy/{name}"), stamp, name, None)
+        };
+        for n in 1..=7 {
+            add(&format!("archive budget {n}.md"), 200 + n)?;
+        }
+        let first = || -> Result<_, IndexError> { Ok(index.search("budget", 1)?[0].path.clone()) };
+        assert_eq!(first()?, Path::new("/dummy/archive budget 7.md"));
+
+        add("Budget.md", 100)?;
+        assert_eq!(first()?, Path::new("/dummy/Budget.md"));
+        Ok(())
     }
 }

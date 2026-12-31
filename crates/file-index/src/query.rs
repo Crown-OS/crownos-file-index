@@ -3,13 +3,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, functions::FunctionFlags, params};
 
 use crate::{IndexError, extract::text_contents};
 
 /// Characters of context on each side of the first match in the contents.
 const SNIPPET_CONTEXT: usize = 40;
-/// Candidates fetched for each hit shown, so that the ranking below has a choice.
+/// Extra contents matches for ranking after removing files already found by name.
 const CANDIDATES_PER_HIT: usize = 6;
 /// Shorter words match too many files by their contents to rank them fast.
 const MIN_CONTENTS_WORD: usize = 3;
@@ -19,8 +19,8 @@ const RECENCY_GROUPS: [i64; 4] = [86_400, 604_800, 2_592_000, 31_536_000];
 const NAMES_SQL: &str = "SELECT f.path, f.is_dir, f.modified
      FROM names JOIN files f ON f.id = names.rowid
      WHERE names MATCH ?1
-     ORDER BY f.modified DESC
-     LIMIT ?2";
+     ORDER BY filename_starts_with(f.path, ?2) DESC, f.modified DESC
+     LIMIT ?3";
 const CONTENTS_SQL: &str = "SELECT f.path, f.is_dir, f.modified
      FROM contents JOIN files f ON f.id = contents.rowid
      WHERE contents MATCH ?1
@@ -33,6 +33,22 @@ pub struct FileHit {
     pub is_dir: bool,
     /// The part of the contents that matched, when the name did not.
     pub snippet: Option<String>,
+}
+
+// SQLite's built-in lower() only folds ASCII. Match the Unicode query words in Rust.
+pub(super) fn register_name_prefix(connection: &Connection) -> rusqlite::Result<()> {
+    connection.create_scalar_function(
+        "filename_starts_with",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let path = ctx.get::<String>(0)?;
+            let prefix = ctx.get::<String>(1)?;
+            Ok(Path::new(&path)
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with(&prefix)))
+        },
+    )
 }
 
 /// Files whose name has every word first, the name starting with the query before the
@@ -49,35 +65,32 @@ pub fn search(
     let candidates = limit.saturating_mul(CANDIDATES_PER_HIT);
     let now = unix_now();
     let whole_query = words.join(" ");
-    let mut by_name: Vec<(bool, usize, Candidate)> = candidates_for(
-        connection, NAMES_SQL, &expression, candidates,
+    let mut hits: Vec<FileHit> = candidates_for(
+        connection,
+        NAMES_SQL,
+        params![
+            expression,
+            whole_query,
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ],
     )?
     .into_iter()
-    .map(|candidate| {
-        let starts = candidate
-            .path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with(&whole_query));
-        (!starts, recency_group(now - candidate.modified), candidate)
-    })
+    .map(|candidate| candidate.into_hit(None))
     .collect();
-    by_name.sort_by_key(|(later, recency, _)| (*later, *recency));
-    let mut hits: Vec<FileHit> = by_name
-        .into_iter()
-        .take(limit)
-        .map(|(_, _, candidate)| candidate.into_hit(None))
-        .collect();
 
     let wants_contents = hits.len() < limit
         && words.iter().all(|word| word.chars().count() >= MIN_CONTENTS_WORD);
     if wants_contents {
         let shown: HashSet<PathBuf> = hits.iter().map(|hit| hit.path.clone()).collect();
-        let mut by_contents: Vec<(usize, Candidate)> =
-            candidates_for(connection, CONTENTS_SQL, &expression, candidates)?
-                .into_iter()
-                .filter(|candidate| !shown.contains(&candidate.path))
-                .map(|candidate| (recency_group(now - candidate.modified), candidate))
-                .collect();
+        let mut by_contents: Vec<(usize, Candidate)> = candidates_for(
+            connection,
+            CONTENTS_SQL,
+            params![expression, i64::try_from(candidates).unwrap_or(i64::MAX)],
+        )?
+        .into_iter()
+        .filter(|candidate| !shown.contains(&candidate.path))
+        .map(|candidate| (recency_group(now - candidate.modified), candidate))
+        .collect();
         by_contents.sort_by_key(|(recency, _)| *recency);
         let room = limit - hits.len();
         hits.extend(by_contents.into_iter().take(room).map(|(_, candidate)| {
@@ -109,20 +122,16 @@ impl Candidate {
 fn candidates_for(
     connection: &Connection,
     sql: &str,
-    expression: &str,
-    candidates: usize,
+    parameters: impl rusqlite::Params,
 ) -> Result<Vec<Candidate>, IndexError> {
     let mut statement = connection.prepare_cached(sql)?;
-    let rows = statement.query_map(
-        rusqlite::params![expression, i64::try_from(candidates).unwrap_or(i64::MAX)],
-        |row| {
-            Ok(Candidate {
-                path: PathBuf::from(row.get::<_, String>(0)?),
-                is_dir: row.get(1)?,
-                modified: row.get(2)?,
-            })
-        },
-    )?;
+    let rows = statement.query_map(parameters, |row| {
+        Ok(Candidate {
+            path: PathBuf::from(row.get::<_, String>(0)?),
+            is_dir: row.get(1)?,
+            modified: row.get(2)?,
+        })
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
